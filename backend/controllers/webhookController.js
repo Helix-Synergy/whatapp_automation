@@ -1,34 +1,39 @@
 const Contact = require('../models/Contact');
 const Message = require('../models/Message');
 const User = require('../models/User');
+const crypto = require('crypto');
 
 // Verify Webhook for Meta
 exports.verifyWebhook = (req, res) => {
-  const verify_token = process.env.VERIFY_TOKEN || process.env.WEBHOOK_VERIFY_TOKEN;
-
-  let mode = req.query['hub.mode'];
-  let token = req.query['hub.verify_token'];
-  let challenge = req.query['hub.challenge'];
-
-  if (mode && token) {
-    if (mode === 'subscribe' && token === verify_token) {
-      console.log('[Webhook] Verified Successfully');
-      res.status(200).send(challenge);
-    } else {
-      res.sendStatus(403);
-    }
-  } else {
-    res.sendStatus(400);
-  }
+  const verifyToken = process.env.VERIFY_TOKEN || process.env.WEBHOOK_VERIFY_TOKEN;
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (!verifyToken) return res.status(503).send('Webhook verification is not configured.');
+  if (mode !== 'subscribe' || typeof token !== 'string' || typeof challenge !== 'string') return res.sendStatus(400);
+  const expected = Buffer.from(verifyToken);
+  const supplied = Buffer.from(token);
+  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) return res.sendStatus(403);
+  return res.status(200).send(challenge);
 };
 
 // Handle Incoming Webhook Events
 exports.handleWebhookEvent = async (req, res) => {
   try {
+    const appSecret = process.env.META_APP_SECRET;
+    const header = req.get('X-Hub-Signature-256') || '';
+    const signature = header.startsWith('sha256=') ? header.slice(7) : '';
+    if (!appSecret) return res.status(503).send('Webhook signature verification is not configured.');
+    if (!Buffer.isBuffer(req.rawBody) || !/^[a-f0-9]{64}$/i.test(signature)) return res.status(401).send('A valid Meta webhook signature is required.');
+    const expected = crypto.createHmac('sha256', appSecret).update(req.rawBody).digest();
+    const supplied = Buffer.from(signature, 'hex');
+    if (supplied.length !== expected.length || !crypto.timingSafeEqual(expected, supplied)) return res.status(401).send('Invalid webhook signature.');
     const body = req.body;
+    if (!body || body.object !== 'whatsapp_business_account' || !Array.isArray(body.entry)) return res.sendStatus(404);
 
     if (body.object === 'whatsapp_business_account') {
       for (const entry of body.entry) {
+        if (!Array.isArray(entry.changes)) continue;
         for (const change of entry.changes) {
           const value = change.value;
           
@@ -84,9 +89,10 @@ const processIncomingMessage = async (msg, contactsInfo) => {
   
   if (!contact) {
     // If contact is unknown, assign to the first user found (admin)
-    const adminUser = await User.findOne({});
+    const ownerUserId = process.env.WHATSAPP_OWNER_USER_ID;
+    const adminUser = ownerUserId ? await User.findById(ownerUserId) : null;
     if (!adminUser) {
-      console.error('[Webhook] No admin user found to assign new contact.');
+      console.error('[Webhook] WHATSAPP_OWNER_USER_ID is missing or does not identify a valid user.');
       return;
     }
     
